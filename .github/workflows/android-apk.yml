@@ -6,6 +6,8 @@
 # Результат: Releases -> «Orbit — debug-сборка (последняя)» -> orbit-debug.apk
 #   (копия лежит в Actions -> запуск -> Artifacts -> Orbit-debug-apk).
 # Если сборка упала: откройте запуск, в блоке Summary будет список ошибок.
+# Обновление: все сборки подписаны одним ключом (android/signing) и имеют растущий versionCode,
+#   поэтому новый APK ставится поверх старого, а настройки Orbit сохраняются.
 #
 # Проект можно загрузить папкой android/ как есть или одним ZIP-архивом в корень
 # репозитория (удобно с телефона): шаг «Найти проект» сам распакует архив.
@@ -109,26 +111,54 @@ jobs:
           sed -i 's/\r$//' gradlew
           chmod +x gradlew
 
-      - name: Постоянный ключ подписи (необязательно)
+      - name: Ключ подписи
         id: key
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.ORBIT_DEBUG_KEYSTORE_BASE64 }}
         run: |
-          ks="$HOME/.android/debug.keystore"
-          if [ -z "${KEYSTORE_B64:-}" ]; then
-            echo "Секрет ORBIT_DEBUG_KEYSTORE_BASE64 не задан: APK будет подписан временным ключом."
-            echo "stable=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          # Android ставит новый APK поверх старого, только если он подписан тем же ключом.
+          # Порядок выбора: свой ключ из секрета, иначе ключ из проекта (android/signing), иначе временный.
+          bundled="$GITHUB_WORKSPACE/android/signing/orbit-debug.keystore"
+          check_key() { keytool -list -keystore "$1" -storepass android -alias androiddebugkey > /dev/null 2>&1; }
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            ks="$RUNNER_TEMP/orbit-own.keystore"
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks" || true
+            if ! check_key "$ks"; then
+              echo "::error title=Ключ подписи не подходит::Секрет ORBIT_DEBUG_KEYSTORE_BASE64 не открывается как keystore с алиасом androiddebugkey и паролем android. Создайте ключ командой из README или удалите секрет: тогда будет использован ключ из проекта."
+              exit 1
+            fi
+            kind="secret"
+          elif check_key "$bundled"; then
+            ks="$bundled"
+            kind="bundled"
+          else
+            ks="$RUNNER_TEMP/orbit-temp.keystore"
+            keytool -genkeypair -keystore "$ks" -storetype JKS -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=Orbit Temporary, O=Orbit, C=US" > /dev/null 2>&1
+            kind="temporary"
+            echo "::warning title=Временный ключ подписи::В проекте нет рабочего файла android/signing/orbit-debug.keystore, поэтому APK подписан временным ключом: новую версию придётся ставить после удаления старой. Загрузите этот файл из архива в репозиторий."
           fi
-          mkdir -p "$HOME/.android"
-          printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"
-          if ! keytool -list -keystore "$ks" -storepass android -alias androiddebugkey > /dev/null 2>&1; then
-            echo "::error title=Ключ подписи не подходит::Секрет ORBIT_DEBUG_KEYSTORE_BASE64 не открывается как keystore с алиасом androiddebugkey и паролем android. Создайте ключ командой из README."
-            exit 1
-          fi
-          echo "Используется постоянный ключ подписи из секрета."
-          echo "stable=true" >> "$GITHUB_OUTPUT"
+          fp="$(keytool -list -v -keystore "$ks" -storepass android -alias androiddebugkey 2>/dev/null | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1)"
+          echo "ORBIT_KEYSTORE_FILE=$ks" >> "$GITHUB_ENV"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$fp" >> "$GITHUB_OUTPUT"
+          echo "Ключ подписи: $kind. Отпечаток SHA-256: $fp"
+
+      - name: Номер версии
+        id: version
+        shell: bash
+        run: |
+          # versionCode — минуты с 1970 года: растёт с каждой сборкой, даже если репозиторий пересоздан.
+          # Android не ставит APK с меньшим versionCode поверх уже установленного.
+          code="$(( $(date +%s) / 60 ))"
+          name="0.1.${GITHUB_RUN_NUMBER}"
+          echo "ORBIT_VERSION_CODE=$code" >> "$GITHUB_ENV"
+          echo "ORBIT_VERSION_NAME=$name" >> "$GITHUB_ENV"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "Версия $name, versionCode $code"
 
       - name: Настроить Gradle и кэш
         uses: gradle/actions/setup-gradle@v6
@@ -144,7 +174,9 @@ jobs:
         working-directory: android
         shell: bash
         env:
-          STABLE_KEY: ${{ steps.key.outputs.stable }}
+          KEY_KIND: ${{ steps.key.outputs.kind }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
         run: |
           src="app/build/outputs/apk/debug/app-debug.apk"
           if [ ! -f "$src" ]; then
@@ -156,19 +188,28 @@ jobs:
           size="$(du -h orbit-debug.apk | cut -f1)"
           sha="$(sha256sum orbit-debug.apk | cut -d' ' -f1)"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          if [ "$STABLE_KEY" = "true" ]; then
-            sign_note="постоянная (новую версию можно ставить поверх старой)"
+          # Подпись самого APK, а не файла ключа: по ней Android решает, обновление это или чужой пакет.
+          # Если у двух сборок отпечаток одинаковый, вторая ставится поверх первой.
+          signer=""
+          apksigner="$(ls -d "${ANDROID_HOME:-/nonexistent}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$apksigner" ]; then
+            signer="$("$apksigner" verify --print-certs orbit-debug.apk 2>/dev/null | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1 || true)"
+          fi
+          if [ "$KEY_KIND" = "temporary" ]; then
+            sign_note="временная: перед установкой новой версии придётся удалить старую"
           else
-            sign_note="временная (перед установкой новой версии удалите старую)"
+            sign_note="постоянная: новая версия ставится поверх старой, данные и настройки сохраняются"
           fi
           {
             echo "## ✅ APK собран"
             echo
+            echo "- Версия: $VERSION_NAME (versionCode $VERSION_CODE)"
             echo "- Файл: orbit-debug.apk, размер $size"
             echo "- Подпись: $sign_note"
-            echo "- SHA-256: $sha"
+            echo "- Отпечаток подписи APK (SHA-256): ${signer:-не удалось прочитать}"
+            echo "- SHA-256 файла: $sha"
             echo "- Где взять: Releases → «Orbit — debug-сборка (последняя)». Запасной путь: блок Artifacts внизу этой страницы (ZIP с APK)."
-            echo "- Установка: откройте APK на телефоне и разрешите установку из этого источника, затем включите службу Orbit в «Специальных возможностях»."
+            echo "- Установка: откройте APK на телефоне. Если Orbit уже стоит, Android предложит обновить его. После установки проверьте, что служба Orbit включена в «Специальных возможностях»."
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Артефакты на бесплатном тарифе занимают квоту 500 МБ (debug-APK весит десятки МБ),
@@ -192,17 +233,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA256: ${{ steps.apk.outputs.sha }}
-          STABLE_KEY: ${{ steps.key.outputs.stable }}
+          KEY_KIND: ${{ steps.key.outputs.kind }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
         run: |
-          if [ "$STABLE_KEY" = "true" ]; then
-            sign_note="Подпись постоянная: новую версию можно ставить поверх старой."
-          else
+          if [ "$KEY_KIND" = "temporary" ]; then
             sign_note="Подпись временная: перед установкой новой версии удалите старую."
+          else
+            sign_note="Подпись постоянная: если Orbit уже установлен, Android предложит обновить его, а данные и настройки сохранятся."
           fi
           cat > "$RUNNER_TEMP/notes.md" <<EOF
-          Автоматическая debug-сборка Orbit из коммита ${GITHUB_SHA::7}.
+          Автоматическая debug-сборка Orbit ${VERSION_NAME} из коммита ${GITHUB_SHA::7}.
 
-          Установка: скачайте orbit-debug.apk, откройте его на телефоне и разрешите установку из этого источника. Затем включите службу Orbit в «Специальных возможностях».
+          Установка и обновление: скачайте orbit-debug.apk и откройте его на телефоне, разрешив установку из этого источника. После установки проверьте, что служба Orbit включена в «Специальных возможностях».
 
           ${sign_note}
 
